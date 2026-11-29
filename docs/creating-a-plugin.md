@@ -372,7 +372,7 @@ cd E:\Code\DSH
 node tools/link-profile.mjs plugins/my-widget/bundle      # 写 link: 依赖 + 建 node_modules 链接
 ```
 
-它会改 `C:\Users\longl\.dsh\profiles\desktop\package.json`（`dependencies` 与 `dsh.profile.bundles`）并重建
+它会改 `%USERPROFILE%\.dsh\profiles\desktop\package.json`（`dependencies` 与 `dsh.profile.bundles`）并重建
 `node_modules\@local\dsh-my-widget` 目录链接。`node tools/new-plugin.mjs` 已经自动做过这一步。
 
 ### 9.2 重载
@@ -442,6 +442,7 @@ node tools/cdp-dock-dump.mjs C:/tmp/shot.png                              # 当�
 - [ ] `node --check index.js`、`node --check client.js` 通过
 - [ ] `node test/*.test.mjs` 全绿
 - [ ] `node tools/check-client-css.mjs client.js` 通过
+- [ ] `node tools/scan-secrets.mjs` 无命中（公开仓库前必跑：别把 key、token、`.env`、profile 的登录 cookie 带出去）
 - [ ] `index.js` 的 hook 都包了 try/catch，异常不会打断对话
 - [ ] 路由做了 `connection.admit`，响应带 `cache-control: no-store`
 - [ ] 客户端拿不到数据时有降级显示，不会整块消失

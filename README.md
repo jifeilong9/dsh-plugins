@@ -29,6 +29,7 @@ E:\Code\DSH
 │  ├─ link-profile.mjs        把插件 bundle 写进 DSH profile（改 package.json + 建目录链接）
 │  ├─ bump.mjs                改版本号（三处一起改）+ 跑版本测试 + 提交打 tag
 │  ├─ check-client-css.mjs    校验 client.js 里的 CSS 模板字符串是否配平
+│  ├─ scan-secrets.mjs        公开仓库前的密钥扫描（npm/GitHub/sk-/私钥/password=）
 │  ├─ asar.js                 读取 DSH 安装包内源码（app.asar）
 │  ├─ search-sessions.js      检索历史会话
 │  └─ cdp-*.mjs               无头 Chrome + CDP：按手机/桌面尺寸量真实布局
@@ -50,7 +51,7 @@ node tools/new-plugin.mjs my-widget --title "我的小部件" --desc "一句话�
 1. 复制 `templates/plugin/bundle` 到 `plugins/my-widget/bundle`，把占位符换成
    `@local/dsh-my-widget` / id `my-widget` / 工具名 `my_widget_ping` / 路由 `/my-widget/status.json`；
 2. 调用 `tools/link-profile.mjs`，把 `link:E:/Code/DSH/plugins/my-widget/bundle`
-   写进 `C:\Users\longl\.dsh\profiles\desktop\package.json`，追加到 `dsh.profile.bundles`，
+   写进 `%USERPROFILE%\.dsh\profiles\desktop\package.json`，追加到 `dsh.profile.bundles`，
    并在 `node_modules\@local\dsh-my-widget` 建目录链接。
 
 然后：
@@ -155,7 +156,7 @@ cd plugins/<slug>/bundle && npm publish --registry=https://registry.npmjs.org
 
 1. 包名不能是 `@local/...`（本机私有 scope，npm 不认）；用未占用的名字（例如 `dsh-magpie-quota-resume`）或你自己的 scope；
 2. 本机 `.npmrc` 的 registry 指向 npmmirror（只读镜像），发布时必须显式指定官方源：`--registry=https://registry.npmjs.org`；
-3. 先 `npm pack --dry-run` 确认打包内容，再 `npm publish`；
+3. 先 `node tools/scan-secrets.mjs`（公开仓库发版前必跑）和 `npm pack --dry-run` 确认内容，再 `npm publish`；
 4. 本地开发可以继续用 `link:` 依赖；别人安装用 `npm i <包名>`，再在 profile 的 `dsh.profile.bundles` 里加上它。
 
 本仓库第一个插件已按此发布：[dsh-magpie-quota-resume@1.3.0](https://www.npmjs.com/package/dsh-magpie-quota-resume)。

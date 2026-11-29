@@ -13,6 +13,17 @@ package-lock.json
 # Vendored DSH documentation exported from the app bundle (local reference only)
 docs/reference/
 
+# Never commit credentials
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+id_rsa*
+credentials.json
+
 # Scratch
 *.log
 .tmp-*

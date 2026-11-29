@@ -16,7 +16,7 @@ node tools/new-plugin.mjs <slug> --title "中文名" --desc "一句话说明"
 ```
 
 命令会复制模板、替换占位符，并调用 `tools/link-profile.mjs` 写进
-`C:\Users\longl\.dsh\profiles\desktop\package.json`（`link:` 依赖 + `dsh.profile.bundles` +
+`%USERPROFILE%\.dsh\profiles\desktop\package.json`（`link:` 依赖 + `dsh.profile.bundles` +
 `node_modules/@local/<name>` 目录链接）。
 
 ## 改完怎么生效
