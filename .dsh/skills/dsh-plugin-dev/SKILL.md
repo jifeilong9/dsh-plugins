@@ -56,3 +56,13 @@ node ../../tools/check-client-css.mjs client.js
 2. 宿主日志里 `apply` 有没有抛；
 3. 路由 HTTP 状态（401 = 鉴权，404 = 路径/未注册，503 = 内部异常）；
 4. 页面 DOM 里有没有你的元素与 `data-*-build`；宿主诊断字段里的 `build`/`why` 是"改了没生效"的最快线索。
+
+## 硬性规则：绝不把敏感信息放进这个仓库
+
+这个仓库是公开的（GitHub public + npm public）。新建或修改插件后：
+
+1. 提交前必须 `node tools/scan-secrets.mjs`（装了 `node tools/install-hooks.mjs` 后 pre-commit 会自动跑）；
+2. 绝不写入：npm/GitHub token、模型 API key、DSH 的 `?token=` 与 cookie、`.npmrc`、`.env`、私钥、代理账号密码；
+3. 代码里只能出现**变量名**（`MAGPIE_GATEWAY_KEY`、`process.env[...]`），不能出现值；
+4. 文档里用 `%USERPROFILE%` / `~`，不要写本机用户名路径；截图只截组件，不截整页；
+5. 一旦发现泄露：**先吊销密钥**，再删文件，最后才处理 git 历史。完整清单见仓库根目录 `AGENTS.md`。

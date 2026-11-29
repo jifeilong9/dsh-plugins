@@ -30,6 +30,7 @@ E:\Code\DSH
 │  ├─ bump.mjs                改版本号（三处一起改）+ 跑版本测试 + 提交打 tag
 │  ├─ check-client-css.mjs    校验 client.js 里的 CSS 模板字符串是否配平
 │  ├─ scan-secrets.mjs        公开仓库前的密钥扫描（npm/GitHub/sk-/私钥/password=）
+│  ├─ install-hooks.mjs       装 pre-commit 钩子：有密钥就拒绝提交
 │  ├─ asar.js                 读取 DSH 安装包内源码（app.asar）
 │  ├─ search-sessions.js      检索历史会话
 │  └─ cdp-*.mjs               无头 Chrome + CDP：按手机/桌面尺寸量真实布局
@@ -39,7 +40,24 @@ E:\Code\DSH
    └─ reference\              从 DSH 安装包里导出的参考文档
 ```
 
+## 安全红线：这个仓库是公开的
+
+**任何密钥、令牌、密码、登录 cookie 都不许进来**——包括 npm token、GitHub token、模型 API key、DSH 访问地址里的 `?token=`、`.npmrc`/`.env`、私钥文件。详细清单和泄露后的处理顺序见 [AGENTS.md](AGENTS.md)。
+
+三层防护：
+
+```bash
+node tools/install-hooks.mjs     # 1. 装一次：pre-commit 自动扫描，命中就拒绝提交
+node tools/scan-secrets.mjs      # 2. 手动/CI 随时扫；命中退出码 1
+npm pack --dry-run               # 3. 发 npm 前确认包里没有多余文件
+```
+
+`.gitignore` 已经挡住 `.env*`、`.npmrc`、`*.pem`、`*.key`、`*.p12`、`id_rsa*`、`credentials.json`；截图只发组件本身，不发整页（避免露出令牌、别人的信息、你本机的路径）。
+
+已经泄露的话，顺序不能反：**先吊销密钥** → 再从文件里删 → 历史里还有就 `git filter-repo` 重写并 force push。
+
 ## 5 分钟新建一个插件
+
 
 ```bash
 cd E:\Code\DSH
