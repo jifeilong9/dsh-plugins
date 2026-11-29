@@ -1,6 +1,9 @@
 # DSH 本地插件仓库
 
-本机 DSH（DeepSeek Harness）的自研插件集合。每个插件是**一个独立的 bundle 包**，放在 `plugins/<slug>/bundle`，通过 profile 的 `link:` 依赖直接挂进 DSH，不需要发布到 npm。
+DSH（DeepSeek Harness）的自研插件集合。每个插件是**一个独立的 bundle 包**，放在 `plugins/<slug>/bundle`：
+开发时用 profile 的 `link:` 依赖直接挂进 DSH，需要给别人用时再发布到 npm。
+
+[![npm](https://img.shields.io/npm/v/dsh-magpie-quota-resume?label=dsh-magpie-quota-resume)](https://www.npmjs.com/package/dsh-magpie-quota-resume)
 
 > 这个目录同时是一个 Trellis 工作区（`.agents/skills/`、`.dsh/DSH.md`、`.trellis/` 属于 Trellis 工作流，本仓库的插件资产只占用
 > `plugins/`、`templates/`、`tools/`、`docs/` 与根 `README.md`，两者互不干扰）。
@@ -10,8 +13,7 @@
 E:\Code\DSH
 ├─ plugins\
 │  └─ magpie-quota-resume\    Magpie 额度 + 限额自动续行插件
-│     └─ bundle\             包名 dsh-magpie-quota-resume（已发布 npm）
-│     ├─ bundle\              这就是插件包本身（被 profile 链接的目录）
+│     ├─ bundle\              插件包本身（即 npm 包 dsh-magpie-quota-resume）
 │     │  ├─ package.json      dsh.bundle.patch / dsh.client 两个字段最关键
 │     │  ├─ cordis.patch.yml  把插件插进宿主插件树
 │     │  ├─ index.js          宿主半：Node 侧（路由、工具、事件、定时任务）
@@ -100,6 +102,13 @@ DSH 的页面侧模块只在页面启动时加载，且页面外壳（`/` 返回
 
 ### magpie-quota-resume — Magpie 额度 + 限额自动续行
 
+```bash
+npm i dsh-magpie-quota-resume              # 发布版
+# 或开发时链接本仓库的 bundle：
+node tools/link-profile.mjs plugins/magpie-quota-resume/bundle
+```
+
+
 模型用量限额用尽后自动等待并在重置后继续；读取本机 Magpie 网关的真实额度与重置时间；底部胶囊显示所选模型对应 provider 的额度窗口、上下文占用；注册 `magpie_quota` 工具。详见 [plugins/magpie-quota-resume/bundle/README.md](plugins/magpie-quota-resume/bundle/README.md)；npm 包名 `dsh-magpie-quota-resume`。
 
 ## 发布到 npm
@@ -110,6 +119,9 @@ DSH 的页面侧模块只在页面启动时加载，且页面外壳（`/` 返回
 2. 本机 `.npmrc` 的 registry 指向 npmmirror（只读镜像），发布时必须显式指定官方源：`--registry=https://registry.npmjs.org`；
 3. 先 `npm pack --dry-run` 确认打包内容，再 `npm publish`；
 4. 本地开发可以继续用 `link:` 依赖；别人安装用 `npm i <包名>`，再在 profile 的 `dsh.profile.bundles` 里加上它。
+
+本仓库第一个插件已按此发布：[dsh-magpie-quota-resume@1.3.0](https://www.npmjs.com/package/dsh-magpie-quota-resume)。
+账号开启了 2FA（`auth-and-writes`）时，`npm publish` 会走浏览器授权后返回 202，此时包名先被占成 `0.0.0-stage` 占位版本，约 1～2 分钟后真实版本才出现在 registry 上——`npm view` 看到 `0.0.0-stage` 不是失败，等一下再查即可。
 
 ## 参考
 

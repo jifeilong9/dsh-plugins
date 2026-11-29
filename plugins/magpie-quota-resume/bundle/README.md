@@ -2,6 +2,25 @@
 
 在模型用量限额（quota / usage limit / rate limit）用尽后，自动等待限额重置并把中断的工作继续下去——相当于把 T3 Code 的「usage limit recovery」搬进 DSH，并且直接读本机 Magpie 网关的实时额度来决定「等到什么时候」。
 
+[![npm](https://img.shields.io/npm/v/dsh-magpie-quota-resume)](https://www.npmjs.com/package/dsh-magpie-quota-resume)
+
+## 安装
+
+```bash
+npm i dsh-magpie-quota-resume
+```
+
+装完把它加进 profile 的 bundle 列表（`~/.dsh/profiles/<profile>/package.json`）：
+
+```json
+{
+  "dependencies": { "dsh-magpie-quota-resume": "^1.3.0" },
+  "dsh": { "profile": { "bundles": ["dsh-magpie-quota-resume"] } }
+}
+```
+
+然后重载 profile（`plugin_manager set_bundle` 关再开，或重启 DSH），刷新页面即可。开发本仓库时也可以不装包，直接 `node tools/link-profile.mjs plugins/magpie-quota-resume/bundle` 用 `link:` 挂本地目录。
+
 ## 行为
 
 1. **限额前的预检（pre-flight）**：每个模型请求发出前，如果当前路由走 Magpie，插件先读一次额度（默认 5 秒缓存）。若已用尽且重置在 `preflight.maxWaitSeconds`（默认 120 秒）内，就在本步骤内静默等到重置再发请求——用户看不到失败，也不浪费一次必然失败的调用；若重置还很远，则照常发请求，交给下面的失败路径处理。

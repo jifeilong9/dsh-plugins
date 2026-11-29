@@ -449,3 +449,19 @@ node tools/cdp-dock-dump.mjs C:/tmp/shot.png                              # 当�
 - [ ] dock 类组件在 400/360/344 px 宽度下都测过（可用 CDP 脚本）
 - [ ] `BUILD` 与 `package.json.version` 一致，宿主 `CLIENT_BUILD` 同步
 - [ ] 插件 `README.md` 写清：做什么、怎么配、怎么验证、有什么限制
+
+### 真正发到 npm 时
+
+```bash
+cd plugins/<slug>/bundle
+npm pack --dry-run                                   # 先看打进包里的文件
+npm publish --registry=https://registry.npmjs.org    # 注意：本机 .npmrc 常指向 npmmirror
+```
+
+几个只有踩过才知道的坑：
+
+- **registry 必须显式指定**。本机 `.npmrc` 里的 npmmirror 是只读镜像，往它发布只会失败。
+- **账号开了 2FA（`auth-and-writes`）** 时，npm 会打印一个浏览器授权地址并轮询 `/-/v1/done`；在浏览器里确认后，`PUT` 返回 **202**，CLI 打印 “being processed and may take a few minutes”。这不是失败。
+- 处理期间 registry 上会出现占位版本 **`0.0.0-stage`**（`stub: true`，「Temporary package placeholder for staged publishing」）。**别去动它**，1～2 分钟后真实版本自动替换它；`npm view <包名> version` 会从 `0.0.0-stage` 跳到你发布的版本。
+- `npm publish --otp=<6 位码>` 适合自动化，但动态码 30 秒过期，跨进程/跨人传递基本必失败——本地交互式（服务器当场挑战）成功率最高。
+- 包名里不要用 `@local/`（私有 scope 发不出去），发布前先 `npm view <name>` 确认没被占。
