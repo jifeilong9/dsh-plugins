@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+pnpm-lock.yaml
+package-lock.json
+
+# Local DSH profile state that happens to live beside plugins
+.dsh/DSH.md
+.dsh/skills/trellis-*/
+.agents/
+.trellis/
+.dsh/sessions/
+
+# Vendored DSH documentation exported from the app bundle (local reference only)
+docs/reference/
+
+# Scratch
+*.log
+.tmp-*
+tmp/
+records/
+screenshots-raw/

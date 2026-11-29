@@ -1,0 +1,56 @@
+{
+  "name": "dsh-magpie-quota-resume",
+  "version": "1.3.0",
+  "description": "DSH plugin: reads live Magpie gateway quota windows and automatically resumes model work after a usage limit resets.",
+  "license": "MIT",
+  "author": "jifeilong9",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "magpie",
+    "quota",
+    "rate-limit",
+    "resume"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jifeilong9/dsh-plugins.git",
+    "directory": "plugins/magpie-quota-resume/bundle"
+  },
+  "homepage": "https://github.com/jifeilong9/dsh-plugins/tree/main/plugins/magpie-quota-resume#readme",
+  "bugs": {
+    "url": "https://github.com/jifeilong9/dsh-plugins/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "magpie.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

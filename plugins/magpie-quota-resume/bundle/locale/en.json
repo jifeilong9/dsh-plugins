@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Quota resume",
+    "description": "Waits out model usage limits and resumes work once they reset. Reads live quota and reset times from the local Magpie gateway, falls back to parsing the failure text; a pre-flight guard absorbs resets that are a couple of minutes away inside the step, longer ones become a durable per-session Schedule task that resumes the turn at the reset time; blocks an active Goal while waiting, and the resume prompt names the provider, window and reset moment. Also registers a magpie_quota tool with live windows, burn-rate/runway estimates and the pending auto-resume state of the current session."
+  }
+}

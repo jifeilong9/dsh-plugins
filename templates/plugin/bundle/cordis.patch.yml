@@ -1,0 +1,12 @@
+# Cordis patch applied to the Host's plugin tree when this bundle is installed.
+#
+# `insert` adds one entry to the profile's plugin list. `id` is how the entry is
+# addressed by the loader / `plugin_manager` (diagnostics show it as
+# `include:<id>`); `name` is the npm package name the bundle ships as.
+#
+# Optional keys on an entry (all punctuation-free YAML):
+#   config: <object>   -> the second argument of apply(ctx, config)
+#   disabled: true     -> install but keep it off
+- insert:
+    - id: __SLUG__
+      name: '__PKG__'

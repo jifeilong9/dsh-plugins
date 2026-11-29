@@ -1,0 +1,3 @@
+- insert:
+    - id: magpie-quota-resume
+      name: 'dsh-magpie-quota-resume'
