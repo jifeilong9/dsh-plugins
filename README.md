@@ -27,10 +27,12 @@ E:\Code\DSH
 ├─ tools\                     仓库级工具
 │  ├─ new-plugin.mjs          脚手架：一条命令生成新插件
 │  ├─ link-profile.mjs        把插件 bundle 写进 DSH profile（改 package.json + 建目录链接）
+│  ├─ bump.mjs                改版本号（三处一起改）+ 跑版本测试 + 提交打 tag
 │  ├─ check-client-css.mjs    校验 client.js 里的 CSS 模板字符串是否配平
 │  ├─ asar.js                 读取 DSH 安装包内源码（app.asar）
 │  ├─ search-sessions.js      检索历史会话
 │  └─ cdp-*.mjs               无头 Chrome + CDP：按手机/桌面尺寸量真实布局
+├─ .github\workflows\publish.yml  打 tag 后自动发 npm（OIDC 可信发布 / token 二选一）
 └─ docs\
    ├─ creating-a-plugin.md    ★ 插件开发完整说明（从这里开始）
    └─ reference\              从 DSH 安装包里导出的参考文档
@@ -111,7 +113,43 @@ node tools/link-profile.mjs plugins/magpie-quota-resume/bundle
 
 模型用量限额用尽后自动等待并在重置后继续；读取本机 Magpie 网关的真实额度与重置时间；底部胶囊显示所选模型对应 provider 的额度窗口、上下文占用；注册 `magpie_quota` 工具。详见 [plugins/magpie-quota-resume/bundle/README.md](plugins/magpie-quota-resume/bundle/README.md)；npm 包名 `dsh-magpie-quota-resume`。
 
+## 发版：GitHub 不会替你更新 npm
+
+GitHub 与 npm 是两个独立系统：`git push` 只把代码推到 GitHub，**npm 上的版本不会动**；只有 `npm publish` 才会写 npm。
+`npm version` 也只改本地 package.json。想要"打 tag 就自动发 npm"，必须中间加一段自动化（`.github/workflows/publish.yml`，见下）。
+
+### 1. 改版本号（插件有三处必须同步，别手改）
+
+```bash
+node tools/bump.mjs magpie-quota-resume patch          # 只改三处 + 跑版本一致性测试
+node tools/bump.mjs magpie-quota-resume 2.0.0 --tag --push   # 顺手提交、打 tag <slug>-v<版本>、推送
+```
+
+它同步 `package.json` 的 `version`、`index.js` 的 `CLIENT_BUILD`、`client.js` 的 `BUILD`，
+然后跑 `test/version.test.mjs`——三者不一致或 client 轮询的路由跟宿主不一致，测试直接失败。
+
+### 2. 打 tag 自动发 npm（可选，一次性配置）
+
+`.github/workflows/publish.yml` 监听 `<slug>-v<版本>` 形式的 tag：从 tag 里取出插件名与版本，
+校验与 `package.json` 一致 → 跑该插件全部测试 → `npm publish --provenance`。
+
+它在配置完成前是**惰性**的（job 被 `vars.NPM_PUBLISH_ENABLED` 挡着），配置步骤：
+
+1. npmjs.com → 包页面 → **Settings → Trusted Publisher → GitHub Actions**：Organization/User 填 `jifeilong9`，Repository 填 `dsh-plugins`，Workflow filename 填 `publish.yml`，Environment 留空。
+2. 解锁 workflow：`gh variable set NPM_PUBLISH_ENABLED --body true`
+3. 之后发版就是：`node tools/bump.mjs <slug> patch --tag --push`，Actions 自动发布（无 token、无动态码，走 OIDC 可信发布，自动带 provenance 签名）。
+
+不想用可信发布也行：在仓库 secrets 里加 `NPM_TOKEN`（npm Automation token），workflow 检测到就用它，检测不到才走 OIDC。
+
+### 3. 手工发（最省事，也最不容易配错）
+
+```bash
+node tools/bump.mjs <slug> patch --tag --push
+cd plugins/<slug>/bundle && npm publish --registry=https://registry.npmjs.org
+```
+
 ## 发布到 npm
+
 
 插件包就是普通 npm 包（`plugins/<slug>/bundle` 就是包根），发布流程与 npm 一致：
 

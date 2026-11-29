@@ -452,11 +452,22 @@ node tools/cdp-dock-dump.mjs C:/tmp/shot.png                              # 当�
 
 ### 真正发到 npm 时
 
+版本号在插件的**三处**被钉住，必须同步（`package.json` 的 `version`、`index.js` 的 `CLIENT_BUILD`、`client.js` 的 `BUILD`）。
+别手改，用脚本：
+
 ```bash
+node tools/bump.mjs <slug> patch                     # 三处一起改 + 跑 test/version.test.mjs
+node tools/bump.mjs <slug> 1.3.1 --tag --push         # 顺手提交、打 tag <slug>-v1.3.1、推送
 cd plugins/<slug>/bundle
 npm pack --dry-run                                   # 先看打进包里的文件
 npm publish --registry=https://registry.npmjs.org    # 注意：本机 .npmrc 常指向 npmmirror
 ```
+
+`bundle/test/version.test.mjs` 会校验：三处版本号一致、client 轮询的路由与宿主 `STATUS_PATH` 一致、
+loader id 与包名一致、`cordis.patch.yml` 引用的包名一致。发版前跑一遍，能挡掉大部分"发了但页面不生效"。
+
+想让 `git push` 顺带发 npm，用 `.github/workflows/publish.yml`（tag 触发，OIDC 可信发布或 `NPM_TOKEN` 二选一，
+默认被 `vars.NPM_PUBLISH_ENABLED` 挡住，配置好再打开），详见仓库 README「发版：GitHub 不会替你更新 npm」。
 
 几个只有踩过才知道的坑：
 
