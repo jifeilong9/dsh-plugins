@@ -9,9 +9,10 @@
  *      Codex-style "Try again at 3:37 PM.", "resets in 2h", Chinese wording …);
  *   2. waits inside the turn when the wait is short (default ≤ 5 min), then
  *      retries the step — the conversation resumes transparently;
- *   3. otherwise ends the failed turn honestly and creates a durable one-shot
- *      Schedule task for the same Session at the reset time, whose delivery is
- *      a normal user message that continues the interrupted work;
+ *   3. otherwise ends the failed turn honestly and, once that turn has ended,
+ *      creates a durable one-shot Schedule task for the same Session at the
+ *      reset time, whose delivery is a normal user message that continues the
+ *      interrupted work;
  *   4. when the provider reports no reset time, probes on a backoff schedule
  *      instead of giving up, so a rolling-window limit still resumes by itself;
  *   5. while waiting, blocks an active Goal with the stable reason code
@@ -56,7 +57,7 @@ const DEFAULT_PROBE_PROMPT =
 const STATUS_PATH = '/magpie-quota/status.json'
 /** Client build this plugin was released with; the page half reports
     its own so a stale page can be spotted and nudged to reload. */
-const CLIENT_BUILD = '1.3.0'
+const CLIENT_BUILD = '1.4.4'
 const MIN_SCHEDULE_SECONDS = 60
 const MAX_RESET_DELAY_MS = 31 * 24 * 60 * 60 * 1000
 
@@ -119,7 +120,7 @@ const DEFAULTS = {
   /** Total inline waiting a single turn may spend before switching to the schedule. */
   inlineBudgetSeconds: 600,
   /** Extra delay added after a parsed reset so a resume never races the provider. */
-  resetMarginSeconds: 45,
+  resetMarginSeconds: 90,
   /** Probe delays (seconds) used when the provider reports no reset time. The last entry repeats. */
   probeDelaysSeconds: [600, 1800, 3600],
   /** Stop probing after this many attempts; 0 means keep probing. */
@@ -399,6 +400,21 @@ function clockLabel(timestamp) {
   }
 }
 
+/** Render a local HH:MM:SS label, so a resume time past the reset minute is unambiguous. */
+function clockLabelSeconds(timestamp) {
+  try {
+    return new Date(timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+/** Percentage for display: one decimal for fractions, whole numbers stay compact. */
+function formatPercent(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '?'
+  return Number.isInteger(value) ? String(value) : value.toFixed(1)
+}
+
 /** Short human duration: `3 天 2 小时`, `42 分钟`, `30 秒`. */
 function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '未知时间'
@@ -438,6 +454,73 @@ export function apply(ctx, config = {}) {
   if (!cfg.enabled) return
 
   const plans = new Map()
+  /** Session → the provider its pending resume task was created for. Seeded
+      from the Schedule catalog at startup, so the answer survives a restart. */
+  const resumeProviders = new Map()
+  // The resume bookkeeping of one Session (check → delete → create) spans
+  // several awaits. Serialize it per Session: two concurrent failures, or a
+  // cleanup racing a schedule, would otherwise delete/create twice and could
+  // even reset the probe counter.
+  const sessionLocks = new Map()
+  function withSessionLock(sessionId, run) {
+    const previous = sessionLocks.get(sessionId) ?? Promise.resolve()
+    const next = previous.then(() => run(), () => run())
+    sessionLocks.set(sessionId, next)
+    const settle = () => {
+      if (sessionLocks.get(sessionId) === next) sessionLocks.delete(sessionId)
+    }
+    next.then(settle, settle)
+    return next
+  }
+
+  /** Compare provider labels/ids the way a user reads them: case and punctuation
+      differences (`OpenCode Go` vs `opencode-go`) are the same provider. */
+  function normalizedProvider(value) {
+    return typeof value === 'string' ? value.toLowerCase().replace(/[^a-z0-9]+/g, '') : ''
+  }
+
+  /** Every provider id the Session's current model selection can be read as:
+      the DSH route (`magpie`) and the Magpie provider in the model id. */
+  function selectedProviders(agent) {
+    const selection = selectionOf(agent)
+    if (selection === undefined) return []
+    const ids = []
+    if (typeof selection.provider === 'string' && selection.provider.length > 0) ids.push(selection.provider)
+    const fromModel = providerFromModel(selection.model)
+    if (typeof fromModel === 'string' && fromModel.length > 0 && !ids.includes(fromModel)) ids.push(fromModel)
+    return ids
+  }
+
+  function sameProvider(label, ids) {
+    const wanted = normalizedProvider(label)
+    if (wanted.length === 0) return true
+    return ids.some((id) => normalizedProvider(id) === wanted)
+  }
+
+  /**
+   * A pending resume belongs to the provider that hit the limit. The moment the
+   * Session sends a request on another provider's model the user has chosen to
+   * continue elsewhere: the task would only wake the Session again later, and
+   * the warning strip would keep claiming a quota this Session no longer uses.
+   * Drop both at send time, so the task cannot fire in the middle of the new
+   * turn and the strip disappears with it.
+   */
+  async function dropResumeOnProviderSwitch(agent) {
+    const sessionId = agent?.session?.id
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return false
+    const label = resumeProviders.get(sessionId)
+    if (label === undefined) return false
+    const ids = selectedProviders(agent)
+    // An unreadable model selection is not a reason to cancel anything.
+    if (ids.length === 0 || sameProvider(label, ids)) return false
+    resumeProviders.delete(sessionId)
+    const plan = plans.get(sessionId)
+    if (plan !== undefined) plan.pending = undefined
+    await removeResumeTasks(sessionId)
+    resumeBlockedGoal(agent)
+    log.info(`magpie-quota: session "${sessionId}" moved from "${label}" to "${ids[0]}"; dropped its pending resume`)
+    return true
+  }
 
   const log = {
     info: (message) => { try { ctx.logger?.info?.(message) } catch { /* logging is best effort */ } },
@@ -553,7 +636,7 @@ export function apply(ctx, config = {}) {
       const details = close.map((window) => {
         const burn = rates.get(`${entry.provider}\u0000${window.name}`)
         const eta = burn === undefined ? '' : `（按当前速度约 ${formatDuration(burn.exhaustInMs)}后用尽）`
-        return `${window.name} ${window.remaining}% left${eta}`
+        return `${window.name} ${formatPercent(window.remaining)}% left${eta}`
       }).join(', ')
       log.warn(`magpie-quota: ${entry.name} is close to its limit (${details})`)
     }
@@ -654,7 +737,7 @@ export function apply(ctx, config = {}) {
         return { ...resolved, blocking: [], windows: [], modelId }
       }
       const windows = resolved.blocking
-        .map((window) => `${window.name} ${window.remaining}%`)
+        .map((window) => `${window.name} ${formatPercent(window.remaining)}%`)
         .join(', ')
       log.info(`magpie-quota: magpie quota "${resolved.provider}" (${windows}) resets in ${Math.round(resolved.waitMs / 1000)}s`)
       return { ...resolved, windows: resolved.blocking, modelId }
@@ -672,7 +755,7 @@ export function apply(ctx, config = {}) {
     for (const provider of value.providers) {
       const windows = Array.isArray(provider.windows) ? provider.windows : []
       const rendered = windows.map((window) => {
-        const left = typeof window.remaining === 'number' ? `${window.remaining}% left` : 'unknown'
+        const left = typeof window.remaining === 'number' ? `${formatPercent(window.remaining)}% left` : 'unknown'
         const reset = typeof window.resetInSeconds === 'number'
           ? ` resets in ${formatDuration(window.resetInSeconds * 1000)}`
             + (typeof window.resetAt === 'string' ? ` (${stampLabel(Date.parse(window.resetAt))})` : '')
@@ -692,27 +775,32 @@ export function apply(ctx, config = {}) {
     }
     const resume = value.resume
     if (resume !== undefined && typeof resume.scheduled === 'boolean') {
+      const left = typeof resume.inSeconds === 'number' ? ` (in ${formatDuration(resume.inSeconds * 1000)})` : ''
+      const at = typeof resume.resumeAt === 'string' ? stampLabel(Date.parse(resume.resumeAt)) : 'unknown'
+      const title = typeof resume.title === 'string' ? ` — ${resume.title}` : ''
       lines.push(resume.scheduled
-        ? `Auto-resume: scheduled at ${resume.resumeAt ?? 'unknown'}${resume.provider === undefined ? '' : ` for ${resume.provider}`}${resume.probes > 0 ? ` (probe ${resume.probes})` : ''}`
+        ? `Auto-resume: scheduled at ${at}${left}${resume.provider === undefined ? '' : ` for ${resume.provider}`}${resume.probes > 0 ? ` (probe ${resume.probes})` : ''}${title} — cancel with magpie_quota {"cancel": true}`
         : 'Auto-resume: nothing pending')
     }
     return lines.join('\n')
   }
 
   /** The pending auto-resume state of one Session, for the quota tool. */
-  function resumeStateFor(agent) {
+  async function resumeStateFor(agent) {
     const sessionId = agent?.session?.id
     if (typeof sessionId !== 'string') return undefined
     const plan = plans.get(sessionId)
-    if (plan === undefined || plan.scheduledAt === undefined) {
-      return { scheduled: false, probes: plan?.probes ?? 0 }
-    }
-    return {
-      scheduled: true,
-      resumeAt: plan.scheduledAt,
-      probes: plan.probes,
-      ...(plan.provider === undefined ? {} : { provider: plan.provider }),
-    }
+    const pending = await pendingResumes(sessionId)
+    const next = pending[0]
+    const probes = plan?.probes ?? 0
+    if (next === undefined) return { scheduled: false, probes }
+    const state = { scheduled: true, probes }
+    if (typeof next.resumeAt === 'string') state.resumeAt = next.resumeAt
+    if (typeof next.inSeconds === 'number') state.inSeconds = next.inSeconds
+    if (plan?.provider !== undefined) state.provider = plan.provider
+    if (typeof next.title === 'string') state.title = next.title
+    if (typeof next.taskId === 'string' && next.taskId.length > 0) state.taskId = next.taskId
+    return state
   }
 
   /** One quota snapshot shaped for both the tool value and its rendered text. */
@@ -733,7 +821,7 @@ export function apply(ctx, config = {}) {
       if (usable.length > 0) lastGoodWindows.set(entry.provider, { at: new Date(now).toISOString(), windows: usable })
     }
     const selected = entries.filter((entry) => providerFilter === undefined || entry.provider === providerFilter)
-    const resume = resumeStateFor(agent)
+    const resume = agent === undefined ? undefined : await resumeStateFor(agent)
     const selection = selectionOf(agent)
     const route = selection === undefined || typeof selection.model !== 'string'
       ? undefined
@@ -779,9 +867,9 @@ export function apply(ctx, config = {}) {
             ...(burn === undefined ? {} : {
               burnPerHour: Math.round(burn.perHour * 10) / 10,
               exhaustInSeconds,
-              exhaustsBeforeReset: resetAtMs !== undefined && exhaustInSeconds !== undefined
-                ? exhaustInSeconds < Math.max(0, (resetAtMs - now) / 1000)
-                : undefined,
+              ...(resetAtMs === undefined || exhaustInSeconds === undefined ? {} : {
+                exhaustsBeforeReset: exhaustInSeconds < Math.max(0, (resetAtMs - now) / 1000),
+              }),
             }),
           }
         }),
@@ -802,6 +890,10 @@ export function apply(ctx, config = {}) {
             provider: {
               type: 'string',
               description: 'Optional provider id to filter, such as "opencode-go" or "zhipu".',
+            },
+            cancel: {
+              type: 'boolean',
+              description: 'Cancel this Session\'s pending auto-resume Schedule task instead of scheduling nothing.',
             },
           },
           additionalProperties: false,
@@ -827,8 +919,11 @@ export function apply(ctx, config = {}) {
                 properties: {
                   scheduled: { type: 'boolean' },
                   resumeAt: { type: 'string' },
+                  inSeconds: { type: 'number' },
                   provider: { type: 'string' },
                   probes: { type: 'number' },
+                  title: { type: 'string' },
+                  taskId: { type: 'string' },
                 },
                 required: ['scheduled'],
                 additionalProperties: false,
@@ -874,7 +969,13 @@ export function apply(ctx, config = {}) {
         },
         async execute(args, exec) {
           const filter = typeof args?.provider === 'string' && args.provider.length > 0 ? args.provider : undefined
-          return await readQuotaSnapshot(filter, exec?.signal, exec?.agent)
+          const agent = exec?.agent
+          const sessionId = agent?.session?.id
+          if (args?.cancel === true && typeof sessionId === 'string') {
+            const removed = await cancelResumeTasks(sessionId)
+            log.info(`magpie-quota: cancelled ${removed.length} resume task(s) of session "${sessionId}"`)
+          }
+          return await readQuotaSnapshot(filter, exec?.signal, agent)
         },
       })
       log.info('magpie-quota: registered the magpie_quota tool')
@@ -924,15 +1025,305 @@ export function apply(ctx, config = {}) {
     return header.origin === 'subagent' || (typeof header.delegationDepth === 'number' && header.delegationDepth > 0)
   }
 
-  function ownsTask(task, sessionId) {
+  /** True when this Schedule task is one of our active auto-resume tasks. */
+  function isOwnedResumeTask(task, sessionId) {
     if (task === null || typeof task !== 'object') return false
     if (typeof task.title !== 'string' || !task.title.startsWith(RESUME_TITLE_PREFIX)) return false
-    if (task.target?.kind !== 'session' || task.target.sessionId !== sessionId) return false
-    return task.status === 'active' && task.executionActive !== true
+    if (task.status !== 'active' || task.executionActive === true) return false
+    if (task.target?.kind !== 'session' || typeof task.target.sessionId !== 'string') return false
+    return sessionId === undefined || task.target.sessionId === sessionId
+  }
+
+  function ownsTask(task, sessionId) {
+    return typeof sessionId === 'string' && isOwnedResumeTask(task, sessionId)
+  }
+
+  /** Compact Session id suffix, so two same-titled Sessions stay apart. */
+  function shortSessionId(sessionId) {
+    const text = typeof sessionId === 'string' ? sessionId : ''
+    const match = /^session-([0-9a-f]{6,8})/i.exec(text)
+    if (match !== null) return match[1]
+    return text.length > 8 ? text.slice(-8) : text
+  }
+
+  /**
+   * A short name for the Session that owns a resume task. Two Sessions in one
+   * workspace used to schedule identically titled tasks; the Session title
+   * (when the runtime exposes it) plus an id suffix keep them apart.
+   */
+  /**
+   * The Session's human title, read from the log-backed title service. The
+   * runtime keeps it out of `session` itself, and the title is what the sidebar
+   * shows, so it is the name a person recognises in the Schedule list.
+   */
+  function sessionTitleOf(agent) {
+    try {
+      const service = ctx.get('sessionTitle')
+      if (service === undefined || service === null || typeof service.get !== 'function') return undefined
+      const snapshot = service.get(agent?.session)
+      const raw = snapshot !== null && typeof snapshot === 'object' ? snapshot.title : snapshot
+      if (typeof raw !== 'string') return undefined
+      const title = raw.trim()
+      return title.length > 0 ? title : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * A short name for the Session that owns a resume task. The human title wins;
+   * otherwise the workspace directory plus an id suffix keeps two untitled
+   * Sessions apart.
+   */
+  function sessionLabel(agent) {
+    const session = agent?.session
+    const suffix = shortSessionId(session?.id)
+    const titled = sessionTitleOf(agent)
+    if (titled !== undefined) {
+      return titled.length > 24 ? titled.slice(0, 24) + '\u2026' : titled
+    }
+    const candidates = [session?.title, session?.header?.title, session?.meta?.title]
+    let name
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        name = candidate.trim()
+        break
+      }
+    }
+    if (name === undefined) {
+      const cwd = session?.header?.cwd
+      if (typeof cwd === 'string' && cwd.length > 0) {
+        const base = cwd.split('/').pop().split(String.fromCharCode(92)).pop()
+        if (typeof base === 'string' && base.length > 0) name = base
+      }
+    }
+    if (name === undefined) return suffix
+    const compact = name.length > 16 ? name.slice(0, 16) + '\u2026' : name
+    return compact + '#' + suffix
+  }
+
+  /**
+   * The label to print in a task title: the Session title when it is unique
+   * among pending resumes, otherwise with the id suffix so two same-named
+   * Sessions still differ.
+   */
+  async function uniqueSessionLabel(agent) {
+    const label = sessionLabel(agent)
+    const sessionId = typeof agent?.session?.id === 'string' ? agent.session.id : undefined
+    if (sessionId === undefined) return label
+    try {
+      const others = (await pendingResumes(undefined))
+        .filter((entry) => entry.sessionId !== sessionId && entry.title.includes(label))
+      if (others.length === 0) return label
+      return `${label}#${shortSessionId(sessionId)}`
+    } catch {
+      return label
+    }
+  }
+
+  /**
+   * Active auto-resume tasks, read from the durable Schedule catalog so the
+   * state survives a restart instead of living only in the `plans` Map.
+   */
+  /** The provider label a resume title carries (`… · <who> · <label> @ …`). */
+  function resumeLabelOf(title) {
+    if (typeof title !== 'string') return undefined
+    const parts = title.split(' · ')
+    if (parts.length < 3) return undefined
+    const raw = parts[2].replace(/ @ \d\d:\d\d.*$/, '').replace(/（第 \d+ 次探测）$/, '').trim()
+    return raw.length === 0 ? undefined : raw
+  }
+
+  /**
+   * Whether a Session can still be resumed: not archived in the Workspace
+   * registry and still present in session storage. Both lookups are optional
+   * (a headless profile may lack them) and default to "still open".
+   */
+  async function sessionStillOpen(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return true
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      const archived = registry?.archivedSessionIds
+      if (Array.isArray(archived) && archived.includes(sessionId)) return false
+    } catch { /* best effort */ }
+    try {
+      const persistence = ctx.get('sessionPersistence')
+      if (persistence !== undefined && typeof persistence.stat === 'function') {
+        return (await persistence.stat(sessionId)) !== undefined
+      }
+    } catch { /* best effort: an unavailable probe must not cancel a task */ }
+    return true
+  }
+
+  async function pendingResumes(sessionId) {
+    let catalog
+    try {
+      catalog = await ctx.schedule.catalog()
+    } catch (error) {
+      log.warn(`magpie-quota: could not list Schedule tasks: ${String(error)}`)
+      return []
+    }
+    if (!Array.isArray(catalog)) return []
+    const now = Date.now()
+    const entries = []
+    for (const task of catalog) {
+      if (!isOwnedResumeTask(task, sessionId)) continue
+      const ownerId = typeof task.target?.sessionId === 'string' ? task.target.sessionId : undefined
+      if (ownerId !== undefined && !(await sessionStillOpen(ownerId))) {
+        log.info(`magpie-quota: dropping a resume task for a closed session "${ownerId}"`)
+        await cancelResumeTasks(ownerId, task.id)
+        continue
+      }
+      const fireAt = typeof task.scheduledAt === 'string' ? Date.parse(task.scheduledAt) : Number.NaN
+      const owner = typeof task.target.sessionId === 'string' ? task.target.sessionId : ''
+      const suffix = shortSessionId(owner)
+      let title = typeof task.title === 'string' ? task.title : RESUME_TITLE_PREFIX
+      // Tasks created before the Session label existed carry no hint at all;
+      // appending the owner suffix keeps two of them tellable apart.
+      if (suffix.length > 0 && !title.includes(suffix)) title = `${title} · #${suffix}`
+      const entry = {
+        taskId: typeof task.id === 'string' ? task.id : '',
+        sessionId: owner,
+        title,
+      }
+      const provider = resumeLabelOf(task.title)
+      if (provider !== undefined) entry.provider = provider
+      if (Number.isFinite(fireAt)) {
+        entry.resumeAt = new Date(fireAt).toISOString()
+        entry.inSeconds = Math.max(0, Math.round((fireAt - now) / 1000))
+        entry.at = clockLabel(fireAt)
+      }
+      entries.push(entry)
+    }
+    entries.sort((a, b) => (Date.parse(a.resumeAt ?? '') || 0) - (Date.parse(b.resumeAt ?? '') || 0))
+    return entries
+  }
+
+  /** Delete the resume tasks this plugin owns; returns the deleted task ids. */
+  async function cancelResumeTasks(sessionId, taskId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      // A task id alone is not enough: the same title prefix is shared by
+      // every Session, and matching without an owner would cancel someone
+      // else's wait.
+      log.warn('magpie-quota: refusing to cancel a resume task without a sessionId')
+      return []
+    }
+    return withSessionLock(sessionId, () => cancelResumeTasksUnlocked(sessionId, taskId))
+  }
+
+  async function cancelResumeTasksUnlocked(sessionId, taskId) {
+    let catalog
+    try {
+      catalog = await ctx.schedule.catalog()
+    } catch (error) {
+      log.warn(`magpie-quota: could not list Schedule tasks: ${String(error)}`)
+      return []
+    }
+    const removed = []
+    for (const task of Array.isArray(catalog) ? catalog : []) {
+      if (!isOwnedResumeTask(task, sessionId)) continue
+      if (taskId !== undefined && task.id !== taskId) continue
+      try {
+        await ctx.schedule.edit({ id: task.id, action: 'delete' })
+        removed.push(typeof task.id === 'string' ? task.id : '')
+        log.info(`magpie-quota: cancelled a resume task: ${task.title}`)
+      } catch (error) {
+        log.warn(`magpie-quota: could not cancel a resume task: ${String(error)}`)
+      }
+    }
+    if (removed.length > 0) resumeProviders.delete(sessionId)
+    return removed
+  }
+
+  /** The `session` query parameter the page pill adds, so each Session sees
+      only its own resume tasks instead of every Session's. */
+  function sessionParamOf(req) {
+    const raw = req !== null && typeof req === 'object' && typeof req.url === 'string' ? req.url : ''
+    if (raw.length === 0) return undefined
+    try {
+      const value = new URL(raw, 'http://127.0.0.1').searchParams.get('session')
+      return value !== null && value.length > 0 ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Read a small JSON request body (the page posts one task id). */  async function readJsonBody(req, limit = 8_192) {
+    if (req === null || typeof req !== 'object' || typeof req.on !== 'function') return undefined
+    const chunks = []
+    let size = 0
+    return await new Promise((resolve) => {
+      let settled = false
+      const finish = (value) => {
+        if (settled) return
+        settled = true
+        resolve(value)
+      }
+      req.on('data', (chunk) => {
+        if (settled) return
+        const buffer = typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : (chunk instanceof Uint8Array ? Buffer.from(chunk) : undefined)
+        if (buffer === undefined) return
+        size += buffer.length
+        if (size > limit) {
+          finish(undefined)
+          return
+        }
+        chunks.push(buffer)
+      })
+      req.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        if (text.length === 0) {
+          finish({})
+          return
+        }
+        try {
+          finish(JSON.parse(text))
+        } catch {
+          finish(undefined)
+        }
+      })
+      req.on('error', () => finish(undefined))
+    })
+  }
+
+  /**
+   * Cancel pending auto-resume tasks at the request of the page. The request
+   * carries one `taskId`, or a `sessionId` to cancel every resume task of that
+   * Session; the reply carries the fresh list so the pill updates at once.
+   */
+  async function handleResumeCancel(req, res) {
+    const send = (status, payload) => {
+      const body = JSON.stringify(payload)
+      res.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': Buffer.byteLength(body),
+      })
+      res.end(body)
+    }
+    const body = await readJsonBody(req)
+    const taskId = typeof body?.taskId === 'string' && body.taskId.length > 0 ? body.taskId : undefined
+    const sessionId = typeof body?.sessionId === 'string' && body.sessionId.length > 0 ? body.sessionId : undefined
+    if (taskId !== undefined && sessionId === undefined) {
+      send(400, { ok: false, error: 'sessionId is required with taskId' })
+      return
+    }
+    if (taskId === undefined && sessionId === undefined) {
+      send(400, { ok: false, error: 'taskId or sessionId is required' })
+      return
+    }
+    const removed = await cancelResumeTasks(sessionId, taskId)
+    send(200, { ok: true, removed, resumes: await pendingResumes(sessionId) })
   }
 
   /** Delete pending resume tasks this plugin created for one Session. */
-  async function removeResumeTasks(sessionId) {
+  function removeResumeTasks(sessionId) {
+    return withSessionLock(sessionId, () => removeResumeTasksUnlocked(sessionId))
+  }
+
+  async function removeResumeTasksUnlocked(sessionId) {
     const stale = { probeIndex: undefined }
     try {
       const catalog = await ctx.schedule.catalog()
@@ -954,17 +1345,33 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       log.warn(`magpie-quota: could not list resume tasks: ${String(error)}`)
     }
+    // No owned task is left for this Session, so no provider is waiting either.
+    resumeProviders.delete(sessionId)
     return stale
   }
 
   /** Create the durable resume task for one Session. */
   async function scheduleResume(agent, failure, waitMs, plan, quota) {
+    // Resolve the human label before taking the Session lock: the label reads
+    // the task catalog and may cancel other Sessions' stale tasks (each with
+    // its own lock), which must never nest inside this Session's lock.
+    const who = await uniqueSessionLabel(agent)
+    return withSessionLock(agent.session.id, () => scheduleResumeUnlocked(agent, failure, waitMs, plan, quota, who))
+  }
+
+  async function scheduleResumeUnlocked(agent, failure, waitMs, plan, quota, who) {
     const sessionId = agent.session.id
     const now = Date.now()
     const knownReset = waitMs !== undefined
     // Delete any pending task first: it may also carry the probe numbering that
+    // Only a Session that is still open can be resumed; archiving or deleting
+    // it cancels the whole point of the task.
+    if (!(await sessionStillOpen(sessionId))) {
+      log.info(`magpie-quota: not scheduling a resume for a closed session "${sessionId}"`)
+      return false
+    }
     // this plugin must continue after a restart.
-    const stale = await removeResumeTasks(sessionId)
+    const stale = await removeResumeTasksUnlocked(sessionId)
     let delaySeconds
     let probeIndex
     if (knownReset) {
@@ -984,16 +1391,26 @@ export function apply(ctx, config = {}) {
 
     const resetAt = now + delaySeconds * 1000
     const provider = typeof failure.provider === 'string' ? failure.provider : undefined
-    const label = quota?.providerName ?? (provider !== undefined && provider.length > 0 ? provider : '模型')
+    // The title carries the provider *id* (`opencode-go`), not its display name:
+    // the id is what a later model selection can be compared against, and the
+    // prompt still renders the pretty name. Without Magpie data the model id is
+    // the next best identity; the route alone (`magpie`) cannot tell two
+    // providers apart.
+    const selection = selectionOf(agent)
+    const fromModel = selection !== undefined ? providerFromModel(selection.model) : undefined
+    const label = quota?.provider
+      ?? (typeof fromModel === 'string' && fromModel.length > 0
+        ? fromModel
+        : (provider !== undefined && provider.length > 0 ? provider : '模型'))
     const title = (knownReset
-      ? `${RESUME_TITLE_PREFIX} · ${label} @ ${clockLabel(resetAt)}`
-      : `${RESUME_TITLE_PREFIX} · ${label}（第 ${probeIndex} 次探测）`).slice(0, 120)
+      ? `${RESUME_TITLE_PREFIX} · ${who} · ${label} @ ${clockLabelSeconds(resetAt)}`
+      : `${RESUME_TITLE_PREFIX} · ${who} · ${label}（第 ${probeIndex} 次探测）`).slice(0, 120)
     const prompt = renderPrompt(knownReset ? cfg.resumePrompt : cfg.probePrompt, {
       provider,
-      providerName: label,
+      providerName: quota?.providerName ?? label,
       model: quota?.modelId,
       window: Array.isArray(quota?.blocking)
-        ? quota.blocking.map((window) => `${window.name} ${window.remaining}%`).join(', ')
+        ? quota.blocking.map((window) => `${window.name} ${formatPercent(window.remaining)}%`).join(', ')
         : undefined,
       resetAt: knownReset ? stampLabel(resetAt) : undefined,
       waitSeconds: delaySeconds,
@@ -1011,6 +1428,7 @@ export function apply(ctx, config = {}) {
       plan.taskId = entry?.id
       plan.scheduledAt = entry?.scheduledAt
       plan.provider = label
+      resumeProviders.set(sessionId, label)
       log.info(`magpie-quota: resume scheduled for session "${sessionId}" in ${delaySeconds}s (${knownReset ? 'reset time' : `probe ${probeIndex}`})`)
       return true
     } catch (error) {
@@ -1018,6 +1436,19 @@ export function apply(ctx, config = {}) {
       return false
     }
   }
+
+  // Sending on another provider's model ends the wait: the user chose to carry
+  // on elsewhere, so the resume task and its warning strip no longer apply.
+  ctx.on('agent/request', async (payload, next) => {
+    try {
+      if (cfg.enabled && cfg.durableResume && payload?.agent !== undefined) {
+        await dropResumeOnProviderSwitch(payload.agent)
+      }
+    } catch (error) {
+      log.warn(`magpie-quota: provider-switch cleanup failed: ${String(error)}`)
+    }
+    return next()
+  })
 
   ctx.on('agent/request', async (payload, next) => {
     try {
@@ -1031,7 +1462,9 @@ export function apply(ctx, config = {}) {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const plan = await quotaPlanFor(agent, { force: attempt > 0 })
         if (plan === undefined || plan.waitMs === undefined || plan.blocking.length === 0) break
-        const marginMs = Math.min(cfg.resetMarginSeconds, 20) * 1000
+        // Same margin as the durable path: a pre-flight retry must not land on
+        // the reset boundary either.
+        const marginMs = Math.round(cfg.resetMarginSeconds) * 1000
         const waitMs = plan.waitMs + marginMs
         if (waitMs > deadline - Date.now()) {
           if (waitedMs === 0) {
@@ -1039,7 +1472,7 @@ export function apply(ctx, config = {}) {
           }
           break
         }
-        log.info(`magpie-quota: pre-flight wait ${Math.round(waitMs / 1000)}s for "${plan.provider}" (${plan.blocking.map((window) => `${window.name} ${window.remaining}%`).join(', ')})`)
+        log.info(`magpie-quota: pre-flight wait ${Math.round(waitMs / 1000)}s for "${plan.provider}" (${plan.blocking.map((window) => `${window.name} ${formatPercent(window.remaining)}%`).join(', ')})`)
         const waited = await cancellableDelay(waitMs, signal)
         if (!waited) break
         waitedMs += waitMs
@@ -1065,21 +1498,24 @@ export function apply(ctx, config = {}) {
         // The retry executor already retries this failure without a budget.
         return next()
       }
+      const sessionId = agent.session.id
+      const plan = planFor(sessionId)
+      // A decision recorded for an earlier attempt of this turn is void once a
+      // later attempt fails differently (or succeeds).
+      if (plan.pending !== undefined && plan.pending.turn === turn) plan.pending = undefined
+
       const classified = classifyFailure(failure, cfg)
       let kind = classified
       if (kind === 'none' && QUOTA_INFORMED_CODES.has(String(failure.code))) {
         // The wording is not a limit, but Magpie may know the route is exhausted.
-        const plan = await quotaPlanFor(agent)
-        if (plan !== undefined && plan.blocking.length > 0 && plan.waitMs !== undefined) {
-          const windows = plan.blocking.map((window) => `${window.name} ${window.remaining}%`).join(', ')
-          log.info(`magpie-quota: treating "${failure.code}" as a usage limit because Magpie reports "${plan.provider}" exhausted (${windows})`)
+        const quotaPlan = await quotaPlanFor(agent)
+        if (quotaPlan !== undefined && quotaPlan.blocking.length > 0 && quotaPlan.waitMs !== undefined) {
+          const windows = quotaPlan.blocking.map((window) => `${window.name} ${formatPercent(window.remaining)}%`).join(', ')
+          log.info(`magpie-quota: treating "${failure.code}" as a usage limit because Magpie reports "${quotaPlan.provider}" exhausted (${windows})`)
           kind = 'limit'
         }
       }
       if (kind !== 'limit') return next()
-
-      const sessionId = agent.session.id
-      const plan = planFor(sessionId)
 
       // Magpie knows the live quota windows, so its reset time is authoritative
       // whenever the failing route goes through it.
@@ -1090,17 +1526,25 @@ export function apply(ctx, config = {}) {
         const inlineCapMs = cfg.inlineMaxSeconds * 1000
         const budgetMs = cfg.inlineBudgetSeconds * 1000
         const used = plan.turn === turn ? plan.inlineUsedMs : 0
-        if (waitMs <= inlineCapMs && used + waitMs <= budgetMs) {
-          rememberInlineWait(plan, turn, waitMs)
-          log.info(`magpie-quota: waiting ${Math.round(waitMs / 1000)}s inside the turn (session "${sessionId}")`)
-          const waited = await cancellableDelay(waitMs, signal)
+        // Never retry on the boundary: the same margin the durable path uses
+        // keeps the first request after the reset from landing a beat too early.
+        const inlineWaitMs = waitMs + Math.round(cfg.resetMarginSeconds) * 1000
+        if (waitMs <= inlineCapMs && used + inlineWaitMs <= budgetMs) {
+          rememberInlineWait(plan, turn, inlineWaitMs)
+          log.info(`magpie-quota: waiting ${Math.round(inlineWaitMs / 1000)}s inside the turn (session "${sessionId}")`)
+          const waited = await cancellableDelay(inlineWaitMs, signal)
           if (!waited) return next()
           return { kind: 'retry' }
         }
       }
 
       if (!cfg.durableResume || isDelegatedChild(agent)) return next()
-      await scheduleResume(agent, { ...failure, provider }, waitMs, plan, magpieReset)
+      // The turn is about to end on this failure, but `turn/end` is appended
+      // only after this handler returns. Record the decision and let the
+      // turn-end handler create the task: a resume task then exists only for a
+      // turn that really ended on a usage limit.
+      plan.pending = { turn, failure: { ...failure, provider }, waitMs, quota: magpieReset }
+      log.info(`magpie-quota: deferring the resume task of session "${sessionId}" to the end of the turn`)
       return next()
     } catch (error) {
       log.warn(`magpie-quota: request-error handling failed: ${String(error)}`)
@@ -1108,29 +1552,43 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  ctx.on('session/event', (session, event) => {
+  ctx.on('session/event', async (session, event) => {
     try {
       if (event?.type !== 'turn/end') return
       const sessionId = session.id
       const plan = plans.get(sessionId)
       const reason = event.data?.reason
+      const turn = event.data?.turn
       if (plan !== undefined) {
         plan.turn = undefined
         plan.inlineUsedMs = 0
       }
-      if (reason?.kind === 'completed') {
-        const agent = ctx.agents.get(sessionId)
+      const kind = typeof reason?.kind === 'string' ? reason.kind : 'completed'
+      if (kind === 'completed') {
+        // Optional: a profile without the agents service still ends turns.
+        try {
+          const agent = ctx.agents?.get?.(sessionId)
+          if (agent !== undefined) resumeBlockedGoal(agent)
+        } catch { /* best effort */ }
+      }
+      // The resume task is created here, once the limit-shortened turn has
+      // really ended, and only for the turn that recorded the decision. Any
+      // other ending — a completed turn, the user's own stop, an interrupt, an
+      // unrelated error — means nothing is waiting for the reset, so the task
+      // goes with the turn that owned it.
+      const pending = kind === 'error' && plan?.pending !== undefined && plan.pending.turn === turn
+        ? plan.pending
+        : undefined
+      if (plan !== undefined) plan.pending = undefined
+      if (pending !== undefined) {
+        const agent = ctx.agents?.get?.(sessionId)
         if (agent !== undefined) {
-          const resumed = resumeBlockedGoal(agent)
-          if (resumed || plan !== undefined) void removeResumeTasks(sessionId)
+          const created = await scheduleResume(agent, pending.failure, pending.waitMs, plan, pending.quota)
+          if (created) return
         }
-        if (plan !== undefined) plans.delete(sessionId)
-        return
       }
-      if (reason?.kind === 'error' && classifyFailure(reason.error, cfg) !== 'limit' && plan !== undefined) {
-        // A different failure took over the session; stop carrying probe state.
-        plans.delete(sessionId)
-      }
+      if (plan !== undefined && plans.get(sessionId) === plan && plan.pending === undefined) plans.delete(sessionId)
+      await removeResumeTasks(sessionId)
     } catch (error) {
       log.warn(`magpie-quota: turn-end handling failed: ${String(error)}`)
     }
@@ -1142,9 +1600,35 @@ export function apply(ctx, config = {}) {
     } catch { /* best effort */ }
   })
 
+  // Archiving a Session says the user does not want it woken later. Quitting
+  // the app only disposes the Agent, so the task deliberately survives that and
+  // is dropped here instead.
+  ctx.on('workspace/session-archived', (request) => {
+    try {
+      const sessionId = request?.sessionId
+      if (sessionId === undefined || sessionId === null) return
+      plans.delete(sessionId)
+      void removeResumeTasks(sessionId)
+      log.info(`magpie-quota: cancelled the resume task of an archived session "${sessionId}"`)
+    } catch { /* best effort */ }
+  })
+
   ctx.effect(() => () => {
     plans.clear()
+    resumeProviders.clear()
   }, 'magpie-quota: clear pending plans')
+
+  // Startup sweep: a Session deleted or archived while the app was closed
+  // leaves a task nobody can use, and pendingResumes() drops those as it reads.
+  // The sweep also remembers which provider each surviving task waits for, so
+  // a model switch right after a restart still cancels it at send time.
+  void pendingResumes(undefined).then((entries) => {
+    for (const entry of entries) {
+      if (typeof entry.sessionId !== 'string' || entry.sessionId.length === 0) continue
+      if (typeof entry.provider !== 'string' || entry.provider.length === 0) continue
+      resumeProviders.set(entry.sessionId, entry.provider)
+    }
+  }).catch(() => {})
 
   // `tools` is optional: the plugin still resumes limits in profiles without it.
   ctx.inject(['tools'], (toolsCtx) => {
@@ -1206,9 +1690,14 @@ export function apply(ctx, config = {}) {
               // quota percentages for the page the browser already authenticated.
             }
           }
+          if ((typeof req.method === 'string' ? req.method.toUpperCase() : 'GET') === 'POST') {
+            await handleResumeCancel(req, res)
+            return
+          }
           try {
             noteClientReport(req)
             const value = await readQuotaSnapshot(undefined, undefined, undefined)
+            value.resumes = await pendingResumes(sessionParamOf(req))
             value.clientBuild = CLIENT_BUILD
             value.clients = [...clientReports.values()]
             const body = JSON.stringify(value)

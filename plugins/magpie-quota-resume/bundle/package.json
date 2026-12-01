@@ -1,6 +1,6 @@
 {
   "name": "dsh-magpie-quota-resume",
-  "version": "1.3.0",
+  "version": "1.4.4",
   "description": "DSH plugin: reads live Magpie gateway quota windows and automatically resumes model work after a usage limit resets.",
   "license": "MIT",
   "author": "jifeilong9",

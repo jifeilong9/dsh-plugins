@@ -14,7 +14,7 @@ npm i dsh-magpie-quota-resume
 
 ```json
 {
-  "dependencies": { "dsh-magpie-quota-resume": "^1.3.0" },
+  "dependencies": { "dsh-magpie-quota-resume": "^1.4.4" },
   "dsh": { "profile": { "bundles": ["dsh-magpie-quota-resume"] } }
 }
 ```
@@ -30,6 +30,7 @@ npm i dsh-magpie-quota-resume
 5. **长等待交给持久定时任务**：否则结束这一轮（用户看到原始限额错误），并在内置 Schedule 中创建一条一次性任务，到预计恢复时间向同一会话投递一条「自动续行」消息，开启新一轮继续工作。DSH 关闭时错过的投递会在下次启动时补投。
 6. **未知重置时间时退避探测**：提供方不告诉重置时间、Magpie 也没有数据时，按 `probeDelaysSeconds`（默认 10 分钟、30 分钟、1 小时后每 1 小时）创建续行探测。探测编号会从遗留任务标题里续上，DSH 重启后不会被重置；`maxProbes` 也按跨重启的累计值计算。
 7. **保护 Goal**：等待期间把进行中的 Goal 以稳定代码 `quota-exhausted` 置为 blocked，避免自动 Goal 轮次把预算空耗在限额上；探测/续行成功（回合 completed）后自动 resume 该 Goal，Goal 轮次随之继续。
+8. **换供应商即取消等待**：续行任务只属于「被限额的那个 provider」。用户把会话模型切到另一个供应商并发出请求时（`agent/request`），插件立刻删除该会话的待续行任务、解除自己加的 Goal 阻塞；输入框上方的额度警示条在客户端下一次轮询时随之消失。这样原 provider 重置时不会再叫醒会话，新的一轮进行到一半时也不会插入续行消息。任务标题里的 provider 因此记的是稳定 id（如 `opencode-go`），提示词里仍是展示名（如 `OpenCode Go`）。
 
 余额不足、账户欠费等需要充值才能恢复的失败（`insufficient balance`、`ACCOUNT_QUOTA`、`余额不足`、`请充值`）不会自动探测。
 
@@ -38,13 +39,13 @@ npm i dsh-magpie-quota-resume
 默认值通常够用。需要调整时，在 profile 的 `cordis.patch.yml` 中按 id 覆盖 `quota-resume` 的配置（覆盖是整块替换，未写的字段仍取默认值）：
 
 ```yaml
-- id: quota-resume
+- id: magpie-quota-resume
   config:
     enabled: true
     providers: []                 # 只对指定 provider 路由生效；空 = 全部
     inlineMaxSeconds: 300         # 重置时间在此范围内的等待放在回合内完成
     inlineBudgetSeconds: 600      # 单个回合内联等待的总预算，超出后改用定时任务
-    resetMarginSeconds: 45        # 在解析出的重置时间之后再多等多久
+    resetMarginSeconds: 90        # 在解析出的重置时间之后再多等多久（默认 90 秒，避开重置瞬间仍被网关拦住的空档）
     probeDelaysSeconds: [600, 1800, 3600]   # 未知重置时间的探测间隔（最后一档重复）
     maxProbes: 0                  # 探测上限；0 = 一直探测
     durableResume: true           # 是否创建持久定时任务
@@ -91,7 +92,7 @@ npm i dsh-magpie-quota-resume
 它返回每个 provider 的窗口、已用/剩余百分比、重置时间与倒计时，并额外给出：
 
 - **消耗速度与续航**：用历史采样估算每小时掉多少个百分点（`burnPerHour`），以及按当前速度还能撑多久（`exhaustInSeconds` / `exhaustsBeforeReset`）——例如「≈80 分钟 of runway at 30%/h — will run out before the reset」，提醒你在撞墙前先收尾或换模型。
-- **本会话的续行状态**：`resume.scheduled` / `resumeAt` / `provider` / `probes`，一眼看出「现在有没有待续行任务、几点会被叫醒」。
+- **本会话的续行状态**：`resume.scheduled` / `resumeAt` / `provider` / `probes` / `inSeconds` / `title` / `taskId`，一眼看出「现在有没有待续行任务、几点会被叫醒」。传 `{"cancel": true}` 可以顺手取消本会话的待续行任务。
 
 ## 底部用量显示（页面胶囊）
 
@@ -100,13 +101,22 @@ npm i dsh-magpie-quota-resume
 - 读当前会话**所选模型**对应的 provider：模型 id 前缀即 Magpie provider，例如 `opencode-go/deepseek-v4.1-flash` → `opencode-go`；
 - 显示该 provider 各窗口的剩余百分比，例如 `OpenCode Go  5h 96% · 7d 98% · 月 99%`；
 - 左侧圆点按最紧张的窗口着色：>30% 绿、10–30% 黄、≤10% 红；
-- 悬停显示每个窗口的重置时刻、倒计时，以及「按当前速度约 X 后用尽（撑不到重置）」；手机上没有悬停，**点一下胶囊**会就地展开同样的明细（再点收起）；
+- 悬停显示每个窗口的重置时刻、倒计时、「按当前速度约 X 后用尽（撑不到重置）」以及待续行任务的提醒（明细里也带取消按钮）；手机上没有悬停，**点一下胶囊**会就地展开同样的明细（再点收起）；
 - 模型路由不经 Magpie、或 Magpie 读取失败时胶囊自动隐藏，不占位；
 - **手机/窄屏**（≤700 px）固定折成两排：第一排是宿主的两条读数（`轮次/步数 · tok/s` 与 `token 总量 · 缓存命中`），第二排是 `额度条 + 上下文环`。为了真正塞进一行，窄屏做了三处“看不见的宽度”回收（不省略任何读数）：① 宿主读数胶囊左右各有 8 px 内边距，两条就是 32 px 隐形宽——现在收到 3 px；② 胶囊内图标与文字的 6 px 间隙收到 4 px；③ dock 的 `column-gap` 12→2 px。再加上字号 12→11 px、图标 14→12 px、`letter-spacing: -0.2px`，合计腾出约 26 px，而两条读数原本只超出卡片宽度约 5 px，所以两行稳定成立。额度条在窄屏隐藏 provider 名字（输入框上方已有模型选择器），也不重复显示 tok/s（速度/缓存/输出 token 在点开明细里）。桌面宽度一律不受影响。
 
 > 布局细节（DOM 实测）：composer 的 dock 是 `<div data-composer-dock>`，本身是 `display:flex; align-items:center; justify-content:center; gap:12px; padding-top:4px`；插槽外壳是 `div[data-slot="conversation.composer.dock"]{display:contents}`，所以每个插件的根元素直接就是 dock 的 flex 项（`flex`/`order`/`align-self` 都生效）。dock 的横向可用宽度 = 卡片宽度（`width: calc(100% - 2×side-clearance - 2×dock-inset)`），而宿主读数胶囊自带 `padding: 1px 8px` —— 两条就是 32px 隐形宽度，这就是"看着还有空、却差几个像素换行"的原因。窄屏因此接管成显式 flex（`flex-wrap: wrap; align-items:center; column-gap:4px`），并把胶囊内边距收到 3px、字号 11px、图标 12px，让两条宿主读数并排在第一行、额度条与上下文环在第二行；全宽度再加一条 `[data-composer-dock] > * { vertical-align: middle }`，保证非 flex 退化情形下也按盒子中线对齐。
 
 数据来自 Host 半注册的同源只读路由 `GET /magpie-quota/status.json`（复用工具用的同一份 Magpie 快照，带 Connection 访问校验），Client 每 30 秒轮询一次；Host 不可用时静默隐藏。
+
+### 提示条（输入框上方）
+
+限额用尽、宿主已经排好自动续行时，输入框上方还会多一条琥珀色警示条（插槽 `conversation.input.dock`，与 T3 Code 的 usage-limit recovery 横幅同构）：
+
+- 左侧 `!` 圆圈图标 + 粗体「`provider` 额度已用尽」；
+- 中间是「`HH:MM:SS` 自动继续（还剩 1 天 2 小时）」，倒计时**每秒**刷新（`inSeconds` 减去本地流逝时间，不额外打网关）；未知重置时间的探测任务显示「重新探测额度」；
+- 右侧「取消自动续行」按钮：`POST /magpie-quota/status.json` 带 `{taskId, sessionId}`，宿主只删除**本会话**的续行任务，成功后提示条立刻消失；失败就地显示「取消失败: …」并保留提示条；
+- 没有待续行任务时不渲染，不占位；同一会话有多条时显示第一条并附「另有 N 条」。
 
 注意：Client 半只在页面启动时加载，改动 `client.js` 后需要**刷新页面**（Ctrl/⌘+R）才能看到新版本；Host 半（`index.js`）重载插件即生效。
 
@@ -127,4 +137,4 @@ npm i dsh-magpie-quota-resume
 
 ## English
 
-`Quota resume` watches `agent/request-error` failures, recognizes usage-limit/quota failures, and resumes work after the limit resets. When the failing route goes through the local Magpie gateway it reads `GET /v1/magpie/quotas` and uses the newest reset among the exhausted quota windows, which is authoritative; otherwise it parses `retry-after` headers and provider wording. Short limits are retried inside the same turn; longer ones become a durable one-shot Schedule task that delivers a "continue where you left off" message to the same session, and unknown reset times probe on a backoff schedule (probe numbering survives restarts). A pre-flight guard (`agent/request`) absorbs a reset that is only a couple of minutes away before the request is even sent, so the user never sees that failure. While waiting it blocks an active Goal with the stable reason `quota-exhausted` and resumes it once a later model request succeeds. The `magpie_quota` tool reports live windows, reset countdowns, a history-based burn rate / runway estimate, and the pending auto-resume state of the current session. A Client half also renders a compact usage pill under the composer for the provider of the Session's selected model, fed by the same-origin `GET /magpie-quota/status.json` route the Host half serves. Balance/billing failures are never auto-resumed.
+`Quota resume` watches `agent/request-error` failures, recognizes usage-limit/quota failures, and resumes work after the limit resets. When the failing route goes through the local Magpie gateway it reads `GET /v1/magpie/quotas` and uses the newest reset among the exhausted quota windows, which is authoritative; otherwise it parses `retry-after` headers and provider wording. Short limits are retried inside the same turn; longer ones become a durable one-shot Schedule task that delivers a "continue where you left off" message to the same session, and unknown reset times probe on a backoff schedule (probe numbering survives restarts). A pre-flight guard (`agent/request`) absorbs a reset that is only a couple of minutes away before the request is even sent, so the user never sees that failure. A pending resume belongs to the provider that hit the limit: sending a request on another provider's model drops the task and its warning strip right away, unblocks the Goal, and never wakes the Session on the old provider. While waiting it blocks an active Goal with the stable reason `quota-exhausted` and resumes it once a later model request succeeds. The `magpie_quota` tool reports live windows, reset countdowns, a history-based burn rate / runway estimate, and the pending auto-resume state of the current session. A Client half also renders a compact usage pill under the composer for the provider of the Session's selected model, fed by the same-origin `GET /magpie-quota/status.json` route the Host half serves. Balance/billing failures are never auto-resumed.
